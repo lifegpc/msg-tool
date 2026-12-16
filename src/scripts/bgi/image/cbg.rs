@@ -331,8 +331,13 @@ impl<'a> CbgDecoder<'a> {
         let input = self.stream.m_input.data[self.stream.m_input.pos..].to_vec();
         let pad_skip = ((width >> 3) + 7) >> 3;
 
-        let output_size = (width * height * 4) as usize;
-        let output = vec![0u8; output_size];
+        let output_size = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("CBG v2 image size overflow"))?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(output_size as usize)?;
+        output.resize(output_size as usize, 0u8);
         let output_mutex = Mutex::new(output);
 
         let decoder = Arc::new(ParallelCbgDecoder {
@@ -383,50 +388,27 @@ impl<'a> CbgDecoder<'a> {
             task?;
         }
 
-        let has_alpha = decoder.has_alpha.qload();
-        let mut output = decoder
+        let output = decoder
             .output
             .lock()
-            .map_err(|e| anyhow::anyhow!("Failed to lock output: {}", e))?
-            .clone();
+            .map(|mut output| std::mem::take(&mut *output))
+            .map_err(|e| anyhow::anyhow!("Failed to lock output: {}", e))?;
 
-        if !has_alpha {
-            let mut src_idx = 0;
-            let mut dst_idx = 0;
-            for _ in 0..self.info.height {
-                for _ in 0..self.info.width {
-                    output[dst_idx] = output[src_idx];
-                    output[dst_idx + 1] = output[src_idx + 1];
-                    output[dst_idx + 2] = output[src_idx + 2];
-                    src_idx += 4;
-                    dst_idx += 3;
-                }
-            }
-            output.truncate(dst_idx);
-        }
-
-        let color_type = if has_alpha {
-            ImageColorType::Bgra
-        } else {
-            ImageColorType::Bgr
-        };
-
-        let img = ImageData {
+        // Each decoded row spans full 8-pixel blocks, even when the image has no alpha.
+        let mut img = ImageData {
             width: decoder.width as u32,
             height: decoder.height as u32,
-            color_type,
+            color_type: ImageColorType::Bgra,
             depth: 8,
             data: output,
         };
-
-        if decoder.width != self.info.width as i32 || decoder.height != self.info.height as i32 {
-            return Ok(draw_on_canvas(
-                img,
-                self.info.width as u32,
-                self.info.height as u32,
-                0,
-                0,
-            )?);
+        let width = u32::from(self.info.width);
+        let height = u32::from(self.info.height);
+        if img.width != width || img.height != height {
+            img = draw_on_canvas(img, width, height, 0, 0)?;
+        }
+        if !decoder.has_alpha.qload() {
+            convert_bgra_to_bgr(&mut img)?;
         }
 
         Ok(img)
