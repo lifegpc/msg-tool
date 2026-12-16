@@ -640,7 +640,7 @@ pub fn decode_img(typ: ImageOutputType, filename: &str) -> Result<ImageData> {
     }
 }
 
-/// Draws an image on a canvas with specified offsets.
+/// Draws an image on a zero-filled canvas, clipping it at the right and bottom edges.
 ///
 /// * `img` - The image data to draw.
 /// * `canvas_width` - The width of the canvas.
@@ -656,24 +656,40 @@ pub fn draw_on_canvas(
     offset_x: u32,
     offset_y: u32,
 ) -> Result<ImageData> {
-    let bytes_per_pixel = img.color_type.bpp(img.depth) as u32 / 8;
-    let mut canvas_data = vec![0u8; (canvas_width * canvas_height * bytes_per_pixel) as usize];
-    let canvas_stride = canvas_width * bytes_per_pixel;
-    let img_stride = img.width * bytes_per_pixel;
+    let bits_per_pixel = img.color_type.bpp(img.depth);
+    if bits_per_pixel == 0 || bits_per_pixel % 8 != 0 {
+        anyhow::bail!("Unsupported pixel bit layout: {} bits", bits_per_pixel);
+    }
+    let bytes_per_pixel = usize::from(bits_per_pixel / 8);
+    let layout = |width: u32, height: u32| {
+        let stride = (width as usize).checked_mul(bytes_per_pixel)?;
+        Some((stride, stride.checked_mul(height as usize)?))
+    };
+    let (img_stride, img_len) = layout(img.width, img.height)
+        .ok_or_else(|| anyhow::anyhow!("Source image size overflow"))?;
+    let src = img.data.get(..img_len).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Image data too short: expected {} bytes, got {}",
+            img_len,
+            img.data.len()
+        )
+    })?;
+    let (canvas_stride, canvas_len) = layout(canvas_width, canvas_height)
+        .ok_or_else(|| anyhow::anyhow!("Canvas size overflow"))?;
+    let mut canvas_data = Vec::new();
+    canvas_data.try_reserve_exact(canvas_len)?;
+    canvas_data.resize(canvas_len, 0);
 
-    for y in 0..img.height {
-        let canvas_y = y + offset_y;
-        if canvas_y >= canvas_height {
-            continue;
+    let copy_width = img.width.min(canvas_width.saturating_sub(offset_x));
+    if copy_width > 0 {
+        let x = offset_x as usize * bytes_per_pixel;
+        let copy_len = copy_width as usize * bytes_per_pixel;
+        let rows = canvas_data
+            .chunks_exact_mut(canvas_stride)
+            .skip(offset_y as usize);
+        for (src_row, dst_row) in src.chunks_exact(img_stride).zip(rows) {
+            dst_row[x..x + copy_len].copy_from_slice(&src_row[..copy_len]);
         }
-        let canvas_start = (canvas_y * canvas_stride + offset_x * bytes_per_pixel) as usize;
-        let img_start = (y * img_stride) as usize;
-        let copy_len = img_stride as usize;
-        if canvas_start + copy_len > canvas_data.len() {
-            continue;
-        }
-        canvas_data[canvas_start..canvas_start + copy_len]
-            .copy_from_slice(&img.data[img_start..img_start + copy_len]);
     }
 
     Ok(ImageData {
