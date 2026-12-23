@@ -389,8 +389,19 @@ impl<T: Write + Seek + Read> ArtemisArcWriter<T> {
             header.pack(&mut writer, false, encoding, &None)?;
             headers.insert(file.to_string(), header);
         }
+        // Reserve space for the official Artemis trailing offset table:
+        // u32 (count + 1), (count + 1) * (u32 end_of_name, u32 0), u32 trailing_table_offset
+        let trailing_off = (writer.stream_position()? - 7) as u32;
+        let trailing_count = files.len() as u32 + 1;
+        writer.write_u32(trailing_count)?;
+        for _ in 0..trailing_count {
+            writer.write_u32(0)?;
+            writer.write_u32(0)?;
+        }
+        writer.write_u32(trailing_off)?;
         let size = writer.stream_position()?;
-        let index_size = size as u32 - 7;
+        let index_size = u32::try_from(size - 7)
+            .map_err(|_| anyhow::anyhow!("PFS index size exceeds 32-bit limit"))?;
         writer.write_u32_at(3, index_size)?;
         Ok(ArtemisArcWriter {
             writer,
@@ -416,7 +427,14 @@ impl<T: Write + Seek + Read> Archive for ArtemisArcWriter<T> {
             return Err(anyhow::anyhow!("File '{}' already exists in archive", name));
         }
         self.writer.seek(SeekFrom::End(0))?;
-        entry.offset = self.writer.stream_position()? as u32;
+        let offset = self.writer.stream_position()?;
+        entry.offset = u32::try_from(offset).map_err(|_| {
+            anyhow::anyhow!(
+                "Archive offset {} for '{}' exceeds 32-bit PFS limit",
+                offset,
+                name
+            )
+        })?;
         let file = ArtemisArcFile {
             header: entry,
             writer: &mut self.writer,
@@ -429,9 +447,24 @@ impl<T: Write + Seek + Read> Archive for ArtemisArcWriter<T> {
         self.writer.seek(SeekFrom::Start(11))?;
         let mut files = self.headers.values().collect::<Vec<_>>();
         files.sort_by_key(|d| d.offset);
+        let mut end_of_names = Vec::with_capacity(files.len());
         for file in files.iter() {
             file.pack(&mut self.writer, false, self.encoding, &None)?;
+            // Points to the start of (_unk, offset, size) relative to index start (file offset 7)
+            let end_of_name = (self.writer.stream_position()? - 7 - 12) as u32;
+            end_of_names.push(end_of_name);
         }
+        let trailing_off = (self.writer.stream_position()? - 7) as u32;
+        self.writer.write_u32((files.len() + 1) as u32)?;
+        for end_of_name in end_of_names {
+            self.writer.write_u32(end_of_name)?;
+            self.writer.write_u32(0)?;
+        }
+        // Sentinel entry + offset of trailing table relative to index start
+        self.writer.write_u32(0)?;
+        self.writer.write_u32(0)?;
+        self.writer.write_u32(trailing_off)?;
+
         if !self.disable_xor {
             self.writer.seek(SeekFrom::Start(7))?;
             let mut sha = IoWrapper(sha1::Sha1::default());
@@ -442,12 +475,13 @@ impl<T: Write + Seek + Read> Archive for ArtemisArcWriter<T> {
             let result = sha.0.finalize();
             let mut xor_key = [0u8; 20];
             xor_key.copy_from_slice(&result);
-            let mut buf = [0u8; 1024];
+            // 64 KiB buffer aligned to 20-byte SHA-1 key length
+            let mut buf = vec![0u8; 65540];
             for file in files.iter() {
                 self.writer.seek(SeekFrom::Start(file.offset as u64))?;
                 let mut pos = 0u32;
                 while pos < file.size {
-                    let bytes_to_read = (file.size - pos).min(1024) as usize;
+                    let bytes_to_read = (file.size - pos).min(buf.len() as u32) as usize;
                     let bytes_read = self.writer.read(&mut buf[..bytes_to_read])?;
                     if bytes_read == 0 {
                         return Err(anyhow::anyhow!(
@@ -456,8 +490,8 @@ impl<T: Write + Seek + Read> Archive for ArtemisArcWriter<T> {
                         ));
                     }
                     for i in 0..bytes_read {
-                        let l = (pos as u64 + i as u64) % 20;
-                        buf[i] ^= xor_key[l as usize];
+                        let l = (pos as usize + i) % 20;
+                        buf[i] ^= xor_key[l];
                     }
                     self.writer.seek_relative(-(bytes_read as i64))?;
                     self.writer.write_all(&buf[..bytes_read])?;
@@ -478,6 +512,15 @@ pub struct ArtemisArcFile<'a, T: Write + Seek> {
 
 impl<'a, T: Write + Seek> Write for ArtemisArcFile<'a, T> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let end = self.pos.checked_add(buf.len() as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "PFS file size overflow")
+        })?;
+        if end > u32::MAX as u64 || (self.header.offset as u64) + end > u32::MAX as u64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Archive size exceeds 32-bit PFS limit",
+            ));
+        }
         self.writer
             .seek(SeekFrom::Start(self.header.offset as u64 + self.pos))?;
         let bytes_written = self.writer.write(buf)?;
@@ -528,5 +571,78 @@ impl<'a, T: Write + Seek> Seek for ArtemisArcFile<'a, T> {
 
     fn stream_position(&mut self) -> std::io::Result<u64> {
         Ok(self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn roundtrip_pfs(disable_xor: bool) {
+        let mut config = ExtraConfig::default();
+        config.artemis_arc_disable_xor = disable_xor;
+        let files = ["system\\init.lua", "script\\01.ast"];
+        let payloads: [&[u8]; 2] = [b"init_payload_1234567890_abcdef", b"astver = 2.0\nast = {}\n"];
+
+        let mut cursor = Cursor::new(Vec::<u8>::new());
+        {
+            let mut writer =
+                ArtemisArcWriter::new(&mut cursor, &files, Encoding::Utf8, &config).unwrap();
+            for (name, data) in files.iter().zip(payloads.iter()) {
+                let mut f = writer.new_file(name, Some(data.len() as u64)).unwrap();
+                f.write_all(data).unwrap();
+            }
+            writer.write_header().unwrap();
+        }
+
+        let buf = cursor.into_inner();
+        assert_eq!(&buf[0..3], if disable_xor { b"pf6" } else { b"pf8" });
+
+        // Verify trailing offset table format inside index_blob
+        let idx_sz = u32::from_le_bytes(buf[3..7].try_into().unwrap()) as usize;
+        let idx = &buf[7..7 + idx_sz];
+        let count = u32::from_le_bytes(idx[0..4].try_into().unwrap()) as usize;
+        assert_eq!(count, files.len());
+
+        let mut pos = 4usize;
+        let mut expected_ends = Vec::with_capacity(count);
+        for _ in 0..count {
+            let nlen = u32::from_le_bytes(idx[pos..pos + 4].try_into().unwrap()) as usize;
+            let end_of_name = (pos + 4 + nlen) as u32;
+            expected_ends.push(end_of_name);
+            pos = end_of_name as usize + 12;
+        }
+        let t_off = u32::from_le_bytes(idx[idx_sz - 4..idx_sz].try_into().unwrap()) as usize;
+        assert_eq!(t_off, pos);
+        let t_count = u32::from_le_bytes(idx[pos..pos + 4].try_into().unwrap()) as usize;
+        assert_eq!(t_count, count + 1);
+        for (i, &exp) in expected_ends.iter().enumerate() {
+            let off = pos + 4 + i * 8;
+            assert_eq!(u32::from_le_bytes(idx[off..off + 4].try_into().unwrap()), exp);
+            assert_eq!(u32::from_le_bytes(idx[off + 4..off + 8].try_into().unwrap()), 0);
+        }
+        let sent_off = pos + 4 + count * 8;
+        assert_eq!(u32::from_le_bytes(idx[sent_off..sent_off + 4].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(idx[sent_off + 4..sent_off + 8].try_into().unwrap()), 0);
+
+        // Verify ArtemisArc reader reads back exact payloads
+        let arc = ArtemisArc::new(MemReader::new(buf), Encoding::Utf8, &config, "root.pfs").unwrap();
+        for (i, expected) in payloads.iter().enumerate() {
+            let mut entry = arc.open_file(i).unwrap();
+            let mut out = Vec::new();
+            entry.read_to_end(&mut out).unwrap();
+            assert_eq!(out.as_slice(), *expected);
+        }
+    }
+
+    #[test]
+    fn test_pfs_pf8_roundtrip_and_trailing_table() {
+        roundtrip_pfs(false);
+    }
+
+    #[test]
+    fn test_pfs_pf6_roundtrip_and_trailing_table() {
+        roundtrip_pfs(true);
     }
 }
